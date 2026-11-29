@@ -1,0 +1,22 @@
+# entornos virtuales
+.venv/
+venv/
+
+# cachés de Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# dataset (fotos de las personas): se comparte aparte
+data/
+gestos/
+
+# modelos: se descargan solos (mano.task, Haar) o se entrenan (paso 4)
+models/*.pth
+models/*.task
+models/*.xml
+
+# editor y sistema
+.vscode/
+Thumbs.db
+desktop.ini
