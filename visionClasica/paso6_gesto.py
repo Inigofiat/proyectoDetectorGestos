@@ -1,51 +1,29 @@
 """
-Paso 6 · De los dedos al gesto y a la orden
+Paso 6 · Del número de dedos al gesto, y del gesto a la orden del robot
 
-El paso 5 da un número de dedos en cada frame, y ese número puede fallar en un frame suelto.
-Para no mandar una orden equivocada al robot se hacen tres cosas:
+El paso 5 cuenta dedos en cada frame, y el número a veces salta (3, 3, 2, 3...). El robot no
+puede recibir una orden por un frame suelto mal contado, así que:
+    1. dedos -> gesto        (0 = puno, 1 = uno, 2 = dos, 3 = tres, 4 = cuatro, 5 = palma)
+    2. gesto -> acción       (palma = INICIAR, puno = PARADA_EMERGENCIA, ...)
+    3. confirmación:         el gesto solo cuenta si se mantiene varios frames seguidos,
+                             y la orden se manda una sola vez
+    4. máquina de estados del robot: REPOSO -> DIBUJANDO <-> PARADO -> FINALIZADO
 
-    1. Votar:     el gesto es el número de dedos más repetido en los últimos VENTANA frames.
-    2. Confirmar: la orden solo se da si el mismo gesto se mantiene FRAMES_CONFIRMAR frames
-                  seguidos (~0,7 s). El puño (PARAR) necesita menos: parar debe ser rápido.
-    3. Mapear:    cada gesto tiene una orden en el diccionario ORDENES.
+Fase 2 · un gesto para cada rotulador:
+    rock 🤘 = rojo   (índice y meñique: 1 valle con las puntas muy separadas)
+    cuatro  = azul   (los cuatro dedos con el pulgar doblado: 3 valles)
+    L       = negro  (índice arriba y pulgar saliendo hacia un lado)
 
-La orden salta UNA sola vez por gesto mantenido. Para repetirla hay que cambiar de gesto o
-quitar la mano del recuadro y volver a ponerla. Una barra verde muestra cuánto falta para
-confirmar el gesto.
-
-Dedos (paso 5): mano abierta 4 valles -> 5 · tres dedos 2 valles -> 3 · dos dedos 1 valle -> 2
-· uno o puño 0 valles -> se distinguen por la altura de la mano sobre la palma.
-La cara también es piel: se detecta con Haar (Práctica 4) y se borra de la máscara.
-Tecla c: calibra la piel con la palma puesta en el recuadro gris.
-
-Uso:  python visionClasica/paso6_gestos.py      (q o ESC para salir)
+Uso:  python visionClasica/paso6_gesto.py      (q o ESC para salir · c para calibrar la piel)
 """
 import math
 import os
 import urllib.request
-from collections import Counter, deque
 
 import cv2
 import numpy as np
 
-CAMARA = 0                             # 0 = cámara del portátil, 1 = webcam USB
-
-# --- paso 6: votación, confirmación y órdenes -------------------------------------------
-VENTANA = 10                           # frames sobre los que se vota
-FRAMES_CONFIRMAR = 20                  # frames seguidos con el mismo gesto para dar la orden (~0,7 s)
-FRAMES_PARAR = 5                       # el puño (0 dedos) se confirma antes: parar debe ser rápido
-ORDENES = {                            # cambia las órdenes por las que quieras para el UR3e
-    0: 'PARAR',
-    1: 'SUBIR',
-    2: 'BAJAR',
-    3: 'IZQUIERDA',
-    4: 'DERECHA',
-    5: 'ABRIR PINZA',
-}
-historial = deque(maxlen=VENTANA)      # últimos números de dedos
-estable = None                         # gesto ganador de la votación
-contador = 0                           # frames seguidos con ese gesto
-orden_activa = ''                      # última orden dada
+CAMARA = 1                             # 0 = cámara del portátil, 1 = webcam USB
 
 cap = cv2.VideoCapture(CAMARA, cv2.CAP_DSHOW)
 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
@@ -66,16 +44,18 @@ caras_haar = cv2.CascadeClassifier(RUTA_HAAR) if hasattr(cv2, 'CascadeClassifier
 if caras_haar is None:
     print('AVISO: este OpenCV no tiene Haar (CascadeClassifier). Instala opencv-contrib-python.')
 
-# barras: umbrales de piel y filtros de los valles (x10 porque las barras solo dan enteros)
+# barras: umbrales de piel y filtros de los gestos (x10 porque las barras solo dan enteros)
 cv2.namedWindow('Ajustes', cv2.WINDOW_NORMAL)
 nada = lambda v: None
 cv2.createTrackbar('Cr min', 'Ajustes', CR_MIN, 255, nada)
 cv2.createTrackbar('Cr max', 'Ajustes', CR_MAX, 255, nada)
 cv2.createTrackbar('Cb min', 'Ajustes', CB_MIN, 255, nada)
 cv2.createTrackbar('Cb max', 'Ajustes', CB_MAX, 255, nada)
-cv2.createTrackbar('Profund x10', 'Ajustes', 6, 20, nada)     # 6 -> 0.6 radios de palma
+cv2.createTrackbar('Profund x10', 'Ajustes', 6, 20, nada)     # 0.6 radios de palma
 cv2.createTrackbar('Angulo max', 'Ajustes', 90, 180, nada)    # grados
-cv2.createTrackbar('Altura x10', 'Ajustes', 20, 40, nada)     # 20 -> 2.0 radios (uno vs puño)
+cv2.createTrackbar('Altura x10', 'Ajustes', 20, 40, nada)     # 2.0 radios (uno vs puño)
+cv2.createTrackbar('Sep rock x10', 'Ajustes', 16, 40, nada)   # 1.6 radios entre las puntas: más = rock
+cv2.createTrackbar('Dist L x10', 'Ajustes', 20, 50, nada)     # el pulgar de la L sale 2.0 radios a un lado
 
 
 def angulo_px(a, b, c):
@@ -106,6 +86,48 @@ def calibrar_piel(roi):
     return max(0, cr_min), min(255, cr_max), max(0, cb_min), min(255, cb_max)
 
 
+# ------------------------------------------------------------ gestos y acciones
+DEDOS_A_GESTO = {0: 'puno', 1: 'uno', 2: 'dos', 3: 'tres', 4: 'cuatro', 5: 'palma'}
+
+GESTO_A_ACCION = {'nada': 'NINGUNA',
+                  'palma': 'INICIAR', 'puno': 'PARADA_EMERGENCIA', 'tres': 'FINALIZAR',
+                  'uno': 'AUMENTAR_VELOCIDAD', 'dos': 'DISMINUIR_VELOCIDAD',
+                  'ele': 'COLOR_NEGRO', 'rock': 'COLOR_ROJO', 'cuatro': 'COLOR_AZUL'}
+
+# frames seguidos para confirmar cada gesto: la parada reacciona rápido; finalizar (irreversible)
+# pide casi un segundo
+FRAMES_NECESARIOS = {'puno': 3, 'tres': 25, 'uno': 8, 'dos': 8, 'palma': 8, 'nada': 1,
+                     'ele': 10, 'rock': 10, 'cuatro': 10}
+
+# estado del robot
+estado, velocidad = 'REPOSO', 30               # velocidad en % (como el speed slider del UR3e)
+color = 'NEGRO'                                # rotulador puesto al empezar
+COLORES_BGR = {'NEGRO': (40, 40, 40), 'ROJO': (0, 0, 255), 'AZUL': (255, 80, 0)}
+candidato, cuenta = 'nada', 0                  # gesto que se está manteniendo y cuántos frames lleva
+ultima_orden = ''
+
+
+def actualizar_robot(estado, velocidad, color, accion):
+    """Máquina de estados del robot (como actualizar() del contador de sentadillas de la Práctica 5):
+    recibe el estado y la acción, y devuelve el estado nuevo. Un cambio de color mientras dibuja
+    hace que el robot acabe el segmento, cambie de rotulador y siga desde ese punto."""
+    if accion == 'INICIAR' and estado in ('REPOSO', 'PARADO', 'FINALIZADO'):
+        estado = 'DIBUJANDO'
+    elif accion == 'PARADA_EMERGENCIA' and estado == 'DIBUJANDO':
+        estado = 'PARADO'
+    elif accion == 'FINALIZAR' and estado != 'FINALIZADO':
+        estado = 'FINALIZADO'
+    elif accion == 'AUMENTAR_VELOCIDAD' and estado == 'DIBUJANDO':
+        velocidad = min(velocidad + 10, 100)
+    elif accion == 'DISMINUIR_VELOCIDAD' and estado == 'DIBUJANDO':
+        velocidad = max(velocidad - 10, 10)
+    elif accion.startswith('COLOR_') and estado == 'DIBUJANDO':
+        nuevo = accion.replace('COLOR_', '')
+        if nuevo != color:
+            color = nuevo
+    return estado, velocidad, color
+
+
 while True:
     ok, frame = cap.read()
     if not ok:
@@ -118,6 +140,8 @@ while True:
     PROF = cv2.getTrackbarPos('Profund x10', 'Ajustes') / 10
     ANG_MAX = cv2.getTrackbarPos('Angulo max', 'Ajustes')
     ALTURA = cv2.getTrackbarPos('Altura x10', 'Ajustes') / 10
+    SEP_ROCK = cv2.getTrackbarPos('Sep rock x10', 'Ajustes') / 10
+    DIST_L = cv2.getTrackbarPos('Dist L x10', 'Ajustes') / 10
 
     # recuadro de la mano (paso 1)
     H, W = frame.shape[:2]
@@ -140,7 +164,6 @@ while True:
         caras = caras_haar.detectMultiScale(gris, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
         for (x, y, w, h) in caras:
             cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 0, 255), 3)
-            # de coordenadas de la imagen entera a las del recuadro, un poco más grande (cuello)
             cx0, cx1 = max(0, x - x0 - w // 10), min(lado, x - x0 + w + w // 10)
             cy0, cy1 = max(0, y - y0 - h // 5), min(lado, y - y0 + int(h * 1.4))
             if cx0 < cx1 and cy0 < cy1:
@@ -162,7 +185,10 @@ while True:
     cv2.rectangle(vis, (xa, ya), (xb, yb), (200, 200, 200), 1)
     texto = 'sin mano' if fraccion <= 0.04 else ('FONDO COMO PIEL: recalibra (c)' if not hay_mano else '')
     dedos = 0
-    progreso = 0.0                         # 0 a 1: cuánto falta para confirmar el gesto
+    valle_ancho, puntas_valle = False, None
+    separacion, lateral = 0.0, 0.0
+    pulgar_fuera = ambas_arriba = False
+    huecos = 0
 
     if hay_mano:
         # centro y radio de la palma (paso 4)
@@ -171,13 +197,10 @@ while True:
         cv2.circle(vis, centro, int(r), (255, 0, 255), 2)
         cv2.drawContours(vis, [mano], -1, (0, 255, 0), 2)
 
-        # simplificar el contorno para quitar los "dientes" de ruido
+        # defectos de convexidad sobre el contorno simplificado (paso 5)
         epsilon = 0.005 * cv2.arcLength(mano, True)
         mano_s = cv2.approxPolyDP(mano, epsilon, True)
-
-        # envolvente como índices y defectos de convexidad
-        indices = cv2.convexHull(mano_s, returnPoints=False)
-        indices = np.sort(indices, axis=0)
+        indices = np.sort(cv2.convexHull(mano_s, returnPoints=False), axis=0)
         try:
             defectos = cv2.convexityDefects(mano_s, indices)
         except cv2.error:
@@ -186,20 +209,26 @@ while True:
         valles = 0
         if defectos is not None:
             for s, e, f, d in defectos.reshape(-1, 4):
-                inicio = tuple(int(v) for v in mano_s[s][0])     # punta de un lado del hueco
-                fin = tuple(int(v) for v in mano_s[e][0])        # punta del otro lado
-                lejos = tuple(int(v) for v in mano_s[f][0])      # el valle
-                profundidad = d / 256                            # OpenCV la da multiplicada por 256
+                inicio = tuple(mano_s[s][0])
+                fin = tuple(mano_s[e][0])
+                lejos = tuple(mano_s[f][0])
+                profundidad = d / 256
                 ang = angulo_px(inicio, lejos, fin)
 
                 # valle entre dedos: profundo, estrecho y por encima de la parte baja de la palma
                 if profundidad > PROF * r and ang < ANG_MAX and lejos[1] < centro[1] + 0.5 * r:
                     valles += 1
+                    puntas_valle = (inicio, fin)
                     cv2.circle(vis, lejos, 8, (255, 0, 0), -1)
                     cv2.circle(vis, inicio, 8, (0, 0, 255), -1)
                     cv2.circle(vis, fin, 8, (0, 0, 255), -1)
+                # valle ancho (pulgar de lado e índice): hondo pero más abierto, con las puntas lejos
+                elif (profundidad > PROF * r and ang < 150 and lejos[1] < centro[1] + 0.5 * r
+                      and math.dist(inicio, fin) > DIST_L * r):
+                    valle_ancho = True
+                    puntas_valle = (inicio, fin)
+                    cv2.circle(vis, lejos, 8, (0, 255, 255), -1)
 
-        # dedos = valles + 1; sin valles, uno o puño según lo alto que sube la mano sobre la palma
         if valles > 0:
             dedos = min(valles + 1, 5)
         else:
@@ -207,30 +236,86 @@ while True:
             altura = centro[1] - punta_y
             dedos = 1 if altura > ALTURA * r else 0
 
+        huecos = valles + (1 if valle_ancho else 0)
+
+        # rock frente a V: separación entre las dos puntas (en radios de palma) y ambas muy arriba
+        if huecos == 1 and puntas_valle is not None:
+            separacion = math.dist(puntas_valle[0], puntas_valle[1]) / r
+            punta_baja = max(puntas_valle, key=lambda p: p[1])
+            ambas_arriba = punta_baja[1] < centro[1] - 1.5 * r
+
+        # L: el índice arriba y el pulgar saliendo hacia un lado a la altura de la palma.
+        # Se busca el punto del contorno más alejado hacia un lado dentro de una franja a la
+        # altura de la palma (la franja no baja mucho para no coger el brazo).
+        pts = mano.reshape(-1, 2)
+        altura_max = centro[1] - pts[:, 1].min()
+        franja = pts[(pts[:, 1] > centro[1] - 1.0 * r) & (pts[:, 1] < centro[1] + 0.6 * r)]
+        if len(franja) > 0:
+            pulgar = franja[np.argmax(np.abs(franja[:, 0] - centro[0]))]
+            lateral = abs(int(pulgar[0]) - centro[0]) / r
+            pulgar_fuera = valles <= 1 and altura_max > ALTURA * r and lateral > DIST_L
+            if pulgar_fuera:
+                cv2.circle(vis, (int(pulgar[0]), int(pulgar[1])), 12, (255, 255, 0), -1)
+
         texto = f'dedos: {dedos}   (valles: {valles})'
 
-        # paso 6: votar, confirmar y dar la orden
-        historial.append(dedos)
-        voto = Counter(historial).most_common(1)[0][0]
-        contador = contador + 1 if voto == estable else 1
-        estable = voto
-        necesarios = FRAMES_PARAR if estable == 0 else FRAMES_CONFIRMAR
-        progreso = min(contador / necesarios, 1.0)
-        if contador == necesarios:                 # salta una sola vez por gesto mantenido
-            orden_activa = ORDENES[estable]
-            print('ORDEN:', orden_activa)          # aquí irá el envío al robot (paso 7)
-    else:
-        historial.clear()
-        estable = None
-        contador = 0
-        orden_activa = ''
+    # gesto: primero la L, después el rock y si no, según el número de dedos
+    gesto = 'nada'
+    if hay_mano:
+        if pulgar_fuera:
+            gesto = 'ele'
+        elif huecos == 1 and ambas_arriba and separacion > SEP_ROCK:
+            gesto = 'rock'
+        else:
+            gesto = DEDOS_A_GESTO.get(dedos, 'nada')
+    accion = GESTO_A_ACCION.get(gesto, 'NINGUNA')
 
-    cv2.putText(frame, texto, (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 255), 4)
-    cv2.putText(frame, f'Cr {CR_MIN}-{CR_MAX}  Cb {CB_MIN}-{CB_MAX}   (c: calibrar con la palma en el recuadro gris)',
-                (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
-    cv2.putText(frame, f'orden: {orden_activa}', (20, 165), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 255, 0), 3)
-    cv2.rectangle(frame, (20, 185), (320, 205), (0, 255, 0), 2)                      # barra de confirmación
-    cv2.rectangle(frame, (20, 185), (20 + int(300 * progreso), 205), (0, 255, 0), -1)
+    # confirmación: frames seguidos con el mismo gesto; con == la orden se manda una sola vez
+    if gesto == candidato:
+        cuenta += 1
+    else:
+        candidato, cuenta = gesto, 1
+    confirmado = cuenta == FRAMES_NECESARIOS.get(gesto, 8)
+
+    if confirmado and accion != 'NINGUNA':
+        antes = (estado, velocidad, color)
+        estado, velocidad, color = actualizar_robot(estado, velocidad, color, accion)
+        if (estado, velocidad, color) != antes:
+            ultima_orden = accion.replace('_', ' ').lower()
+            print(f'[ROBOT] {accion}: {antes[0]} -> {estado}  (velocidad {velocidad} %, color {color})')
+        else:
+            print(f'[ROBOT] {accion} ignorada en estado {estado}')
+
+    # ventana 'Camara': barra de confirmación, gesto y panel del robot
+    necesarios = FRAMES_NECESARIOS.get(candidato, 8)
+    progreso = min(cuenta / necesarios, 1.0) if candidato != 'nada' else 0.0
+    cv2.rectangle(frame, (x0, y1 + 10), (x1, y1 + 26), (80, 80, 80), -1)
+    cv2.rectangle(frame, (x0, y1 + 10), (x0 + int((x1 - x0) * progreso), y1 + 26), (0, 255, 255), -1)
+    if gesto != 'nada':
+        (tw, th), _ = cv2.getTextSize(gesto, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)
+        cv2.rectangle(frame, (x0, y1 + 32), (x0 + tw + 16, y1 + 44 + th), (30, 30, 30), -1)
+        cv2.putText(frame, gesto, (x0 + 8, y1 + 38 + th), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+
+    color_estado = {'REPOSO': (200, 200, 200), 'DIBUJANDO': (0, 200, 0),
+                    'PARADO': (0, 0, 255), 'FINALIZADO': (255, 150, 0)}[estado]
+    panel = frame.copy()
+    cv2.rectangle(panel, (15, 15), (430, 165), (30, 30, 30), -1)
+    frame = cv2.addWeighted(panel, 0.65, frame, 0.35, 0)
+    cv2.circle(frame, (45, 55), 14, color_estado, -1)
+    cv2.putText(frame, estado, (72, 67), cv2.FONT_HERSHEY_SIMPLEX, 1.1, color_estado, 3)
+    cv2.rectangle(frame, (31, 92), (59, 120), COLORES_BGR[color], -1)
+    cv2.rectangle(frame, (31, 92), (59, 120), (255, 255, 255), 1)
+    cv2.putText(frame, f'{color.lower()}    {velocidad} %', (72, 115), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+    cv2.putText(frame, ultima_orden, (31, 150), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (170, 170, 170), 1)
+
+    # ventana 'Mano': información técnica para ajustar
+    cv2.rectangle(vis, (0, 0), (vis.shape[1], 76), (30, 30, 30), -1)
+    for k, linea in enumerate([texto,
+                               f'separacion {separacion:.1f} r  pulgar {lateral:.1f} r  '
+                               f'L {"si" if pulgar_fuera else "no"}',
+                               f'Cr {CR_MIN}-{CR_MAX}  Cb {CB_MIN}-{CB_MAX}   c = calibrar']):
+        cv2.putText(vis, linea, (8, 22 + 22 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
+
     cv2.imshow('Camara', frame)
     cv2.imshow('Mano', vis)
     cv2.imshow('Ajustes', limpia)
